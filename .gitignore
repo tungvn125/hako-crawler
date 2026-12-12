@@ -1,0 +1,8 @@
+.venv
+*.json
+*.lock
+proxies.txt
+logs/
+chapters/
+backup/
+allproxy/
