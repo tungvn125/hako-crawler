@@ -8,3 +8,4 @@ backup/
 allproxy/
 *.DS_Store
 .git.sec
+._pyproject.toml
