@@ -7,3 +7,4 @@ chapters/
 backup/
 allproxy/
 *.DS_Store
+.git.sec
