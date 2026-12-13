@@ -1,0 +1,20 @@
+[project]
+name = "hako-crawler"
+version = "0.1.0"
+description = "A resumable Hako crawler that exports light novels to EPUB"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx[http2,brotli,zstd]>=0.28,<1",
+    "urllib3>=2,<3",
+]
+
+[project.optional-dependencies]
+use-login = [
+    "cloakbrowser",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.5",
+]
