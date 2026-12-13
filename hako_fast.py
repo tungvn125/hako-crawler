@@ -154,18 +154,6 @@ EXIT_INFRASTRUCTURE = 3
 EXIT_RETRY_LATER = 4
 EXIT_STOPPED = 130
 
-# ckey.vn rotating residential proxy (https://ckey.vn/docs — /api/getproxyxoay)
-# Real backend redirects to proxyxoay.shop; response uses empty auth: "ip:port::"
-CKEY_API_URL = "https://ckey.vn/api/getproxyxoay"
-CKEY_OK_STATUS = 100
-CKEY_WAIT_STATUS = 101          # "Con Ns moi co the doi proxy"
-CKEY_SOFT_TTL_SEC = 720          # soft-refresh between series (IP lives 15-30 min)
-CKEY_MIN_IP_TTL_SEC = 60         # provider min hold before rotate (doc/guard)
-CKEY_WAIT_MAX_SEC = 90
-CKEY_FETCH_RETRIES = 4
-CKEY_DIE_AFTER_RE = re.compile(r"die sau\s+(\d+)\s*s", re.IGNORECASE)
-CKEY_WAIT_RE = re.compile(r"Con\s+(\d+)\s*s", re.IGNORECASE)
-
 IMAGE_PLACEHOLDER = "Anh tam thoi bi tat."
 CHAPTER_BANNER_PATH = "/ln/series/chapter-banners/"
 MAX_CHAPTER_IMAGE_BYTES = 25 * 1024 * 1024
@@ -1782,277 +1770,8 @@ def parse_proxies_file(path: Path) -> list:
     return proxies
 
 
-def _mask_ckey_key(key: str) -> str:
-    key = (key or "").strip()
-    if len(key) <= 8:
-        return "***"
-    return f"{key[:4]}…{key[-4:]}"
-
-
-def parse_ckey_keys_arg(raw: str) -> list:
-    """Parse comma-separated ckey proxy keys (dedupe, preserve order)."""
-    keys = []
-    seen = set()
-    for part in (raw or "").split(","):
-        k = part.strip()
-        if k and k not in seen:
-            seen.add(k)
-            keys.append(k)
-    return keys
-
-
-def parse_ckey_keys_file(path: Path) -> list:
-    """Parse a text file of ckey keys (one per line, # comments OK)."""
-    keys = []
-    seen = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.split("#", 1)[0].strip()
-        if line and line not in seen:
-            seen.add(line)
-            keys.append(line)
-    if not keys:
-        raise ValueError(f"{path}: no ckey keys found")
-    return keys
-
-
-def resolve_ckey_keys(args) -> list:
-    """Resolve ckey keys: --ckey-keys > --ckey-keys-file > CKEY_PROXY_KEYS env."""
-    raw_arg = getattr(args, "ckey_keys", None) or ""
-    if raw_arg:
-        keys = parse_ckey_keys_arg(raw_arg)
-        if not keys:
-            raise ValueError("--ckey-keys produced no valid keys")
-        return keys
-    keys_file = getattr(args, "ckey_keys_file", None)
-    if keys_file:
-        return parse_ckey_keys_file(Path(keys_file).expanduser())
-    env_raw = os.environ.get("CKEY_PROXY_KEYS", "")
-    if env_raw.strip():
-        return parse_ckey_keys_arg(env_raw)
-    return []
-
-
-def normalize_ckey_proxy_string(raw: str) -> str:
-    """Normalize ckey proxyhttp body to `http://[user:pass@]host:port`.
-
-    Accepts:
-      - ``ip:port:user:pass``
-      - ``ip:port::``          (ckey residential: empty auth)
-      - ``ip:port``
-      - full URL already containing ``://``
-    """
-    raw = (raw or "").strip()
-    if not raw:
-        raise ValueError("empty ckey proxy string")
-    if "://" in raw:
-        return normalize_proxy(raw)
-    parts = raw.split(":")
-    if len(parts) == 4:
-        ip, port, user, passwd = parts
-        if not ip or not port:
-            raise ValueError(f"invalid ckey proxy string: {raw}")
-        # Empty user/pass is normal for ckey residential pool.
-        if user or passwd:
-            return f"http://{user}:{passwd}@{ip}:{port}"
-        return f"http://{ip}:{port}"
-    if len(parts) == 2:
-        ip, port = parts
-        if not ip or not port:
-            raise ValueError(f"invalid ckey proxy string: {raw}")
-        return f"http://{ip}:{port}"
-    raise ValueError(f"invalid ckey proxy string: {raw}")
-
-
-def _parse_ckey_seconds(message: str, pattern: re.Pattern) -> int | None:
-    if not message:
-        return None
-    m = pattern.search(str(message))
-    if not m:
-        return None
-    try:
-        return max(0, int(m.group(1)))
-    except (TypeError, ValueError):
-        return None
-
-
-def fetch_ckey_proxy_info(keyproxy: str, nhamang: str = "random",
-                          tinhthanh: int = 0, timeout: int = 20) -> dict:
-    """Call ckey API; return dict with proxy_url + optional die_after_sec.
-
-    Handles status 101 (must wait before rotate) by sleeping and retrying.
-    Follows 302 redirect ckey.vn → proxyxoay.shop automatically.
-    """
-    if not keyproxy:
-        raise ValueError("keyproxy is required")
-    last_err = None
-    for attempt in range(1, CKEY_FETCH_RETRIES + 1):
-        try:
-            response = httpx.get(
-                CKEY_API_URL,
-                params={
-                    "keyproxy": keyproxy,
-                    "nhamang": nhamang or "random",
-                    "tinhthanh": int(tinhthanh or 0),
-                },
-                timeout=timeout,
-                headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
-                follow_redirects=True,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except Exception as e:
-            last_err = e
-            log.warning("ckey API request attempt %d/%d failed key=%s: %s",
-                        attempt, CKEY_FETCH_RETRIES, _mask_ckey_key(keyproxy), e)
-            time.sleep(min(2 * attempt, 8))
-            continue
-
-        status = data.get("status")
-        message = str(data.get("message") or "")
-        if status == CKEY_WAIT_STATUS:
-            wait_s = _parse_ckey_seconds(message, CKEY_WAIT_RE)
-            if wait_s is None:
-                wait_s = CKEY_MIN_IP_TTL_SEC
-            wait_s = min(max(wait_s + 1, 1), CKEY_WAIT_MAX_SEC)
-            log.info("ckey status=101 key=%s — wait %ds before rotate (%s)",
-                     _mask_ckey_key(keyproxy), wait_s, message)
-            time.sleep(wait_s)
-            continue
-        if status != CKEY_OK_STATUS:
-            raise RuntimeError(
-                f"ckey API status={status} key={_mask_ckey_key(keyproxy)} body={data}"
-            )
-        proxyhttp = data.get("proxyhttp") or ""
-        if not proxyhttp:
-            raise RuntimeError(
-                f"ckey API missing proxyhttp key={_mask_ckey_key(keyproxy)} body={data}"
-            )
-        proxy_url = normalize_ckey_proxy_string(proxyhttp)
-        die_after = _parse_ckey_seconds(message, CKEY_DIE_AFTER_RE)
-        return {
-            "proxy_url": proxy_url,
-            "die_after_sec": die_after,
-            "message": message,
-            "raw": data,
-        }
-
-    raise RuntimeError(
-        f"ckey API failed for key={_mask_ckey_key(keyproxy)} after "
-        f"{CKEY_FETCH_RETRIES} attempts: {last_err}"
-    )
-
-
-def fetch_ckey_proxy(keyproxy: str, nhamang: str = "random",
-                     tinhthanh: int = 0, timeout: int = 20) -> str:
-    """Call ckey /api/getproxyxoay and return a normalized HTTP proxy URL."""
-    return fetch_ckey_proxy_info(
-        keyproxy, nhamang=nhamang, tinhthanh=tinhthanh, timeout=timeout,
-    )["proxy_url"]
-
-
-class CkeyProxyLease:
-    """Lease one ckey key: soft-refresh between series, force on CF/proxy fail.
-
-    Does NOT burst-rotate mid-batch. Caller re-logins after force refresh.
-    """
-
-    def __init__(self, key: str, nhamang: str = "random", tinhthanh: int = 0,
-                 soft_ttl: int = CKEY_SOFT_TTL_SEC):
-        self.key = key
-        self.nhamang = nhamang or "random"
-        self.tinhthanh = int(tinhthanh or 0)
-        self.soft_ttl = max(CKEY_MIN_IP_TTL_SEC, int(soft_ttl))
-        self._base_soft_ttl = self.soft_ttl
-        self._proxy_url = ""
-        self._leased_at = 0.0
-        self._die_after_sec = None
-
-    @property
-    def proxy_url(self) -> str:
-        return self._proxy_url
-
-    @property
-    def age_sec(self) -> float:
-        if not self._leased_at:
-            return float("inf")
-        return time.monotonic() - self._leased_at
-
-    def needs_refresh(self) -> bool:
-        if not self._proxy_url:
-            return True
-        return self.age_sec >= self.soft_ttl
-
-    def ensure(self, force: bool = False) -> str:
-        if not force and not self.needs_refresh():
-            return self._proxy_url
-        prev_age = self.age_sec if self._proxy_url else 0.0
-        info = fetch_ckey_proxy_info(self.key, self.nhamang, self.tinhthanh)
-        url = info["proxy_url"]
-        prev = self._proxy_url
-        self._proxy_url = url
-        self._leased_at = time.monotonic()
-        self._die_after_sec = info.get("die_after_sec")
-        # Cap soft TTL so we refresh before the provider kills the IP.
-        if self._die_after_sec is not None and self._die_after_sec > 0:
-            # Refresh a bit early (60s) but never below provider min hold.
-            self.soft_ttl = max(
-                CKEY_MIN_IP_TTL_SEC,
-                min(self._base_soft_ttl, max(self._die_after_sec - 60, CKEY_MIN_IP_TTL_SEC)),
-            )
-        else:
-            self.soft_ttl = self._base_soft_ttl
-        host = urlparse(url).hostname or "?"
-        port = urlparse(url).port or "?"
-        extra = ""
-        if self._die_after_sec is not None:
-            extra = f", die_after={self._die_after_sec}s, soft_ttl={self.soft_ttl}s"
-        if force or not prev:
-            log.info("ckey: leased proxy for key=%s → %s:%s (age reset%s)",
-                     _mask_ckey_key(self.key), host, port, extra)
-        else:
-            log.info("ckey: soft-refresh key=%s → %s:%s (age was %.0fs%s)",
-                     _mask_ckey_key(self.key), host, port, prev_age, extra)
-        return self._proxy_url
-
-
-def is_proxy_or_cf_error(exc: BaseException) -> bool:
-    """True if error likely means CF challenge / dead proxy / transport fail."""
-    if isinstance(exc, httpx.TransportError):
-        request = getattr(exc, "request", None)
-        return request is None or is_hako_url(str(request.url))
-    if isinstance(exc, httpx.HTTPStatusError):
-        if not is_hako_url(str(exc.request.url)):
-            return False
-        status = exc.response.status_code
-        if status in {403, 407, 429} or 500 <= status <= 599:
-            return True
-    msg = str(exc).lower()
-    needles = (
-        "cloudflare",
-        "just a moment",
-        "cf_clearance",
-        "proxy",
-        "tunnel",
-        "connection",
-        "timed out",
-        "timeout",
-        "max retries",
-        "remote end closed",
-        "ssl",
-        "403",
-        "429",
-        "502",
-        "503",
-        "504",
-        "page too short",
-    )
-    return any(needle in msg for needle in needles)
-
-
 def rebuild_session(proxy_url: str = "", cred=None, profile_dir: Path | None = None,
                     headless: bool = True,
-                    lease: "CkeyProxyLease | None" = None,
-                    force_lease: bool = False,
                     previous_session: httpx.Client | None = None,
                     chapter_workers: int = DEFAULT_CHAPTER_WORKERS
                     ) -> tuple[httpx.Client, str]:
@@ -2060,18 +1779,8 @@ def rebuild_session(proxy_url: str = "", cred=None, profile_dir: Path | None = N
 
     Returns (session, proxy_url).
     """
-    lease_state = None
-    if lease is not None:
-        lease_state = (
-            lease._proxy_url,
-            lease._leased_at,
-            lease._die_after_sec,
-            lease.soft_ttl,
-        )
     new_session = None
     try:
-        if lease is not None:
-            proxy_url = lease.ensure(force=force_lease)
         new_session = create_session(
             proxy_url or "",
             chapter_workers=chapter_workers,
@@ -2089,13 +1798,6 @@ def rebuild_session(proxy_url: str = "", cred=None, profile_dir: Path | None = N
         )
         _adaptive_cooldown.reset()
     except Exception:
-        if lease is not None and lease_state is not None:
-            (
-                lease._proxy_url,
-                lease._leased_at,
-                lease._die_after_sec,
-                lease.soft_ttl,
-            ) = lease_state
         if new_session is not None:
             try:
                 new_session.close()
@@ -2185,17 +1887,14 @@ def test_credentials(email: str, passwd: str, proxy_url: str = "",
         return False
 
 
-def run_preflight(creds, proxies, skip, headless: bool = True,
-                  ckey_keys=None, nhamang: str = "random",
-                  tinhthanh: int = 0):
-    """Pre-flight creds + static proxies and/or ckey keys.
+def run_preflight(creds, proxies, skip, headless: bool = True):
+    """Pre-flight creds + static proxies.
 
-    Returns (good_creds, good_proxies, good_ckey_keys).
+    Returns (good_creds, good_proxies).
     """
-    ckey_keys = list(ckey_keys or [])
     if skip:
         log.warning("--skip-preflight: skipping tests.")
-        return creds, proxies, ckey_keys
+        return creds, proxies
     good_creds = {}
     if creds:
         log.info("Pre-flight: testing %d credential(s)...", len(creds))
@@ -2212,54 +1911,27 @@ def run_preflight(creds, proxies, skip, headless: bool = True,
             log.info("  proxy %s: %s", p, "OK" if ok else "FAIL -- dropped")
             if ok:
                 good_proxies.append(p)
-    good_ckey = []
-    if ckey_keys:
-        log.info("Pre-flight: testing %d ckey key(s) (nhamang=%s, tinhthanh=%s)...",
-                 len(ckey_keys), nhamang, tinhthanh)
-        for key in ckey_keys:
-            try:
-                url = fetch_ckey_proxy(key, nhamang=nhamang, tinhthanh=tinhthanh)
-                ok = test_proxy(url)
-                log.info("  ckey %s → %s: %s",
-                         _mask_ckey_key(key),
-                         urlparse(url).hostname or "?",
-                         "OK" if ok else "FAIL -- dropped")
-                if ok:
-                    good_ckey.append(key)
-            except Exception as e:
-                log.warning("  ckey %s: FAIL -- %s", _mask_ckey_key(key), e)
     if creds and not good_creds:
         raise RuntimeError("All credentials failed pre-flight.")
     if proxies and not good_proxies:
         raise RuntimeError("All proxies failed pre-flight.")
-    if ckey_keys and not good_ckey:
-        raise RuntimeError("All ckey keys failed pre-flight.")
-    return good_creds, good_proxies, good_ckey
+    return good_creds, good_proxies
 
 
-def assign_worker_resources(workers, creds, proxies=None, ckey_keys=None):
-    """Assign cred + static proxy XOR ckey key per worker (random shuffle)."""
+def assign_worker_resources(workers, creds, proxies=None):
+    """Assign cred + static proxy per worker (random shuffle)."""
     proxies = list(proxies or [])
-    ckey_keys = list(ckey_keys or [])
     cred_pairs = list(creds.items())
     random.shuffle(cred_pairs)
     random.shuffle(proxies)
-    random.shuffle(ckey_keys)
     assignments = []
     for i in range(workers):
         cred = cred_pairs[i % len(cred_pairs)] if cred_pairs else None
-        if ckey_keys:
-            proxy = None
-            ckey_key = ckey_keys[i % len(ckey_keys)]
-        else:
-            proxy = proxies[i % len(proxies)] if proxies else None
-            ckey_key = None
-        assignments.append({"cred": cred, "proxy": proxy, "ckey_key": ckey_key})
+        proxy = proxies[i % len(proxies)] if proxies else None
+        assignments.append({"cred": cred, "proxy": proxy})
     if workers > len(cred_pairs) and cred_pairs:
         log.warning("%d workers but only %d credentials.", workers, len(cred_pairs))
-    if ckey_keys and workers > len(ckey_keys):
-        log.warning("%d workers but only %d ckey keys.", workers, len(ckey_keys))
-    elif proxies and workers > len(proxies):
+    if proxies and workers > len(proxies):
         log.warning("%d workers but only %d proxies.", workers, len(proxies))
     return assignments
 
@@ -4669,8 +4341,6 @@ def write_failed_txt(output_dir, failed_urls):
 
 def run_explicit(session, series_urls, output_dir,
                  chapter_workers=DEFAULT_CHAPTER_WORKERS, proxy_url="",
-                 lease: "CkeyProxyLease | None" = None, cred=None,
-                 profile_dir: Path | None = None, headless: bool = True,
                  catalog_file: Path | None = None, force_recrawl: bool = False,
                  image_workers: int = DEFAULT_IMAGE_WORKERS,
                  image_memory_mib: int = DEFAULT_IMAGE_MEMORY_MIB):
@@ -4685,15 +4355,6 @@ def run_explicit(session, series_urls, output_dir,
                 log.info("[%d/%d] Skipping %s -- %s", i, len(series_urls), slug, reason)
                 continue
 
-            if lease is not None and lease.needs_refresh():
-                log.info("ckey soft-refresh before %s (age=%.0fs)", slug, lease.age_sec)
-                session, proxy_url = rebuild_session(
-                    lease=lease, force_lease=False, cred=cred,
-                    profile_dir=profile_dir, headless=headless,
-                    previous_session=session,
-                    chapter_workers=chapter_workers,
-                )
-
             log.info("[%d/%d] Processing %s", i, len(series_urls), url)
             try:
                 process_series(session, url, output_dir,
@@ -4706,33 +4367,9 @@ def run_explicit(session, series_urls, output_dir,
                 write_failed_txt(output_dir, failed)
                 raise
             except Exception as e:
-                if lease is not None and is_proxy_or_cf_error(e):
-                    log.warning("CF/proxy error on %s (%s) -- force refresh + retry once",
-                                slug, e)
-                    try:
-                        session, proxy_url = rebuild_session(
-                            lease=lease, force_lease=True, cred=cred,
-                            profile_dir=profile_dir, headless=headless,
-                            previous_session=session,
-                            chapter_workers=chapter_workers,
-                        )
-                        process_series(session, url, output_dir,
-                                       concurrency=chapter_workers, proxy_url=proxy_url,
-                                       catalog_file=catalog_file,
-                                       image_workers=image_workers,
-                                       image_memory_mib=image_memory_mib,
-                                       force_recrawl=force_recrawl)
-                    except StopRequested:
-                        write_failed_txt(output_dir, failed)
-                        raise
-                    except Exception as e2:
-                        log.error("Series %s FAILED after retry: %s", slug, e2)
-                        catalog_mark_failed(slug, e2, series_url=url, path=catalog_file)
-                        failed.append(url)
-                else:
-                    log.error("Series %s FAILED: %s", slug, e)
-                    catalog_mark_failed(slug, e, series_url=url, path=catalog_file)
-                    failed.append(url)
+                log.error("Series %s FAILED: %s", slug, e)
+                catalog_mark_failed(slug, e, series_url=url, path=catalog_file)
+                failed.append(url)
             if _stop:
                 write_failed_txt(output_dir, failed)
                 raise StopRequested()
@@ -4906,8 +4543,6 @@ def _dry_run_print(series_list, categories, intersect):
 
 def run_category(session, categories, intersect, max_n, output_dir,
                  dry_run=False, chapter_workers=DEFAULT_CHAPTER_WORKERS, proxy_url="",
-                 lease: "CkeyProxyLease | None" = None, cred=None,
-                 profile_dir: Path | None = None, headless: bool = True,
                  catalog_file: Path | None = None, force_recrawl: bool = False,
                  image_workers: int = DEFAULT_IMAGE_WORKERS,
                  image_memory_mib: int = DEFAULT_IMAGE_MEMORY_MIB):
@@ -4993,15 +4628,6 @@ def run_category(session, categories, intersect, max_n, output_dir,
                 )
                 continue
 
-            if lease is not None and lease.needs_refresh():
-                log.info("ckey soft-refresh before %s (age=%.0fs)", slug, lease.age_sec)
-                session, proxy_url = rebuild_session(
-                    lease=lease, force_lease=False, cred=cred,
-                    profile_dir=profile_dir, headless=headless,
-                    previous_session=session,
-                    chapter_workers=chapter_workers,
-                )
-
             log.info("[%d/%d] Processing %s (%s)", i, len(series_list), slug, item.get("title", ""))
             try:
                 epub_name = process_series(session, url, output_dir,
@@ -5036,70 +4662,17 @@ def run_category(session, categories, intersect, max_n, output_dir,
                     state_path, slug, "skipped", value=str(e),
                 )
             except Exception as e:
-                retried = False
-                if lease is not None and is_proxy_or_cf_error(e):
-                    log.warning("CF/proxy error on %s (%s) -- force refresh + retry once",
-                                slug, e)
-                    try:
-                        session, proxy_url = rebuild_session(
-                            lease=lease, force_lease=True, cred=cred,
-                            profile_dir=profile_dir, headless=headless,
-                            previous_session=session,
-                            chapter_workers=chapter_workers,
-                        )
-                        epub_name = process_series(session, url, output_dir,
-                                                   intersect_mode=intersect,
-                                                   categories=categories,
-                                                   concurrency=chapter_workers,
-                                                   proxy_url=proxy_url,
-                                                   catalog_file=catalog_file,
-                                                   image_workers=image_workers,
-                                                   image_memory_mib=image_memory_mib,
-                                                   force_recrawl=force_recrawl)
-                        validation = _validated_completed_artifact(
-                            output_dir, slug, epub_name,
-                        )
-                        if not validation.valid:
-                            raise RuntimeError(
-                                "Completed EPUB failed validation: "
-                                f"{validation.error}"
-                            )
-                        record_series_terminal_state(
-                            state_path,
-                            slug,
-                            "completed",
-                            value=epub_name,
-                            validation=validation,
-                        )
-                        retried = True
-                    except StopRequested:
-                        _touch_state(state_path)
-                        write_failed_txt(output_dir, failed_urls)
-                        raise
-                    except SeriesSkipped as se:
-                        log.info("[%d/%d] Skipped %s after retry -- %s",
-                                 i, len(series_list), slug, se)
-                        record_series_terminal_state(
-                            state_path,
-                            slug,
-                            "skipped",
-                            value=str(se),
-                        )
-                        retried = True
-                    except Exception as e2:
-                        e = e2
-                if not retried:
-                    log.error("Series %s FAILED: %s", slug, e)
-                    catalog_mark_failed(slug, e, series_url=url,
-                                        categories=categories, path=catalog_file)
-                    record_series_terminal_state(
-                        state_path,
-                        slug,
-                        "failed",
-                        error=str(e),
-                        url=url,
-                    )
-                    failed_urls.append(url)
+                log.error("Series %s FAILED: %s", slug, e)
+                catalog_mark_failed(slug, e, series_url=url,
+                                    categories=categories, path=catalog_file)
+                record_series_terminal_state(
+                    state_path,
+                    slug,
+                    "failed",
+                    error=str(e),
+                    url=url,
+                )
+                failed_urls.append(url)
             processed += 1
             write_failed_txt(output_dir, failed_urls)
             if _stop:
@@ -5237,14 +4810,11 @@ def partition_slices(items, n):
 def run_worker_slice(session, slice_items, state_path, output_dir, worker_index,
                      intersect_mode=False, categories=None,
                      chapter_workers=DEFAULT_CHAPTER_WORKERS, proxy_url="",
-                     lease: "CkeyProxyLease | None" = None,
-                     cred=None, profile_dir: Path | None = None,
-                     headless: bool = True,
                      catalog_file: Path | None = None,
                      force_recrawl: bool = False,
                      image_workers: int = DEFAULT_IMAGE_WORKERS,
                      image_memory_mib: int = DEFAULT_IMAGE_MEMORY_MIB):
-    """Process a worker slice. Mutates session/proxy_url when lease refreshes."""
+    """Process a worker slice."""
     try:
         tag = f"[w{worker_index}]"
         failed_urls = []
@@ -5309,17 +4879,6 @@ def run_worker_slice(session, slice_items, state_path, output_dir, worker_index,
                 )
                 continue
 
-            # Soft-refresh ckey lease between series (not mid-chapter).
-            if lease is not None and lease.needs_refresh():
-                log.info("%s ckey soft-refresh before %s (age=%.0fs)",
-                         tag, slug, lease.age_sec)
-                session, proxy_url = rebuild_session(
-                    lease=lease, force_lease=False, cred=cred,
-                    profile_dir=profile_dir, headless=headless,
-                    previous_session=session,
-                    chapter_workers=chapter_workers,
-                )
-
             log.info("%s [%d/%d] Processing %s (%s)",
                      tag, i, len(slice_items), slug, item.get("title", ""))
             try:
@@ -5355,72 +4914,18 @@ def run_worker_slice(session, slice_items, state_path, output_dir, worker_index,
                     state_path, slug, "skipped", value=str(e),
                 )
             except Exception as e:
-                retried = False
-                if lease is not None and is_proxy_or_cf_error(e):
-                    log.warning(
-                        "%s CF/proxy error on %s (%s) -- force refresh + retry once",
-                        tag, slug, e,
-                    )
-                    try:
-                        session, proxy_url = rebuild_session(
-                            lease=lease, force_lease=True, cred=cred,
-                            profile_dir=profile_dir, headless=headless,
-                            previous_session=session,
-                            chapter_workers=chapter_workers,
-                        )
-                        epub_name = process_series(session, url, output_dir,
-                                                   intersect_mode=intersect_mode,
-                                                   categories=categories,
-                                                   concurrency=chapter_workers,
-                                                   proxy_url=proxy_url,
-                                                   catalog_file=catalog_file,
-                                                   image_workers=image_workers,
-                                                   image_memory_mib=image_memory_mib,
-                                                   force_recrawl=force_recrawl)
-                        validation = _validated_completed_artifact(
-                            output_dir, slug, epub_name,
-                        )
-                        if not validation.valid:
-                            raise RuntimeError(
-                                "Completed EPUB failed validation: "
-                                f"{validation.error}"
-                            )
-                        record_series_terminal_state(
-                            state_path,
-                            slug,
-                            "completed",
-                            value=epub_name,
-                            validation=validation,
-                        )
-                        retried = True
-                    except StopRequested:
-                        _touch_state(state_path)
-                        raise
-                    except SeriesSkipped as se:
-                        log.info("%s [%d/%d] Skipped %s after retry -- %s",
-                                 tag, i, len(slice_items), slug, se)
-                        record_series_terminal_state(
-                            state_path,
-                            slug,
-                            "skipped",
-                            value=str(se),
-                        )
-                        retried = True
-                    except Exception as e2:
-                        e = e2
-                if not retried:
-                    log.error("%s Series %s FAILED: %s", tag, slug, e)
-                    catalog_mark_failed(slug, e, series_url=url,
-                                        categories=categories, path=catalog_file)
-                    record_series_terminal_state(
-                        state_path,
-                        slug,
-                        "failed",
-                        error=str(e),
-                        url=url,
-                        worker=worker_index,
-                    )
-                    failed_urls.append(url)
+                log.error("%s Series %s FAILED: %s", tag, slug, e)
+                catalog_mark_failed(slug, e, series_url=url,
+                                    categories=categories, path=catalog_file)
+                record_series_terminal_state(
+                    state_path,
+                    slug,
+                    "failed",
+                    error=str(e),
+                    url=url,
+                    worker=worker_index,
+                )
+                failed_urls.append(url)
             processed += 1
             if _stop:
                 raise StopRequested()
@@ -5485,42 +4990,22 @@ def worker_main(args):
     force_recrawl = bool(getattr(args, "force_recrawl", False)
                          or getattr(args, "worker_force_recrawl", False))
 
-    lease = None
-    ckey_key = getattr(args, "worker_ckey_key", None) or ""
     session = None
     ownership_transferred = False
     try:
-        if ckey_key:
-            lease = CkeyProxyLease(
-                ckey_key,
-                nhamang=getattr(args, "worker_ckey_nhamang", None) or "random",
-                tinhthanh=int(getattr(args, "worker_ckey_tinhthanh", 0) or 0),
-            )
-            session, proxy_url = rebuild_session(
-                lease=lease, force_lease=True, cred=cred,
-                profile_dir=prof, headless=headless,
-                chapter_workers=chapter_workers,
-            )
-            log.info("%s worker starting (ckey=%s, proxy=%s, cred=%s, slice=%d, "
-                     "intersect=%s, chapter_workers=%d, image_workers=%d, image_memory_mib=%d)",
-                     tag, _mask_ckey_key(ckey_key),
-                     urlparse(proxy_url).hostname or "?",
-                     cred[0] if cred else "none", len(slice_items),
-                     intersect, chapter_workers, image_workers, image_memory_mib)
-        else:
-            proxy_url = args.worker_proxy or ""
-            session, proxy_url = rebuild_session(
-                proxy_url=proxy_url,
-                cred=cred,
-                profile_dir=prof,
-                headless=headless,
-                chapter_workers=chapter_workers,
-            )
-            log.info("%s worker starting (proxy=%s, cred=%s, slice=%d, "
-                     "intersect=%s, chapter_workers=%d, image_workers=%d, image_memory_mib=%d)",
-                     tag, proxy_url or "direct",
-                     cred[0] if cred else "none", len(slice_items),
-                     intersect, chapter_workers, image_workers, image_memory_mib)
+        proxy_url = args.worker_proxy or ""
+        session, proxy_url = rebuild_session(
+            proxy_url=proxy_url,
+            cred=cred,
+            profile_dir=prof,
+            headless=headless,
+            chapter_workers=chapter_workers,
+        )
+        log.info("%s worker starting (proxy=%s, cred=%s, slice=%d, "
+                 "intersect=%s, chapter_workers=%d, image_workers=%d, image_memory_mib=%d)",
+                 tag, proxy_url or "direct",
+                 cred[0] if cred else "none", len(slice_items),
+                 intersect, chapter_workers, image_workers, image_memory_mib)
 
         try:
             ownership_transferred = True
@@ -5530,8 +5015,6 @@ def worker_main(args):
                 categories=categories or None,
                 chapter_workers=chapter_workers,
                 proxy_url=proxy_url,
-                lease=lease, cred=cred,
-                profile_dir=prof, headless=headless,
                 catalog_file=catalog_file,
                 force_recrawl=force_recrawl,
                 image_workers=image_workers,
@@ -5569,8 +5052,7 @@ def _write_worker_cred(cred, index):
     return path
 
 
-def _build_worker_cmd(args, index, slice_file, cred_file, proxy, output_dir,
-                      ckey_key: str = ""):
+def _build_worker_cmd(args, index, slice_file, cred_file, proxy, output_dir):
     cmd = [sys.executable, str(REPO_ROOT / "hako_fast.py"),
            "--worker-mode", "--worker-index", str(index),
            "--worker-slice-file", str(slice_file),
@@ -5588,13 +5070,7 @@ def _build_worker_cmd(args, index, slice_file, cred_file, proxy, output_dir,
         cmd += ["--worker-intersect"]
     if cred_file:
         cmd += ["--worker-cred-file", str(cred_file)]
-    if ckey_key:
-        cmd += ["--worker-ckey-key", ckey_key]
-        cmd += ["--worker-ckey-nhamang",
-                getattr(args, "ckey_nhamang", None) or "random"]
-        cmd += ["--worker-ckey-tinhthanh",
-                str(int(getattr(args, "ckey_tinhthanh", 0) or 0))]
-    elif proxy:
+    if proxy:
         cmd += ["--worker-proxy", proxy]
     if args.log_file:
         cmd += ["--log-file", str(Path(args.log_file).expanduser())]
@@ -5703,31 +5179,23 @@ def run_coordinator(args, output_dir):
     workers = max(1, args.workers)
     creds = {}
     proxies = []
-    ckey_keys = list(getattr(args, "_ckey_keys_resolved", None) or [])
-    nhamang = getattr(args, "ckey_nhamang", None) or "random"
-    tinhthanh = int(getattr(args, "ckey_tinhthanh", 0) or 0)
     if args.cred_file:
         creds = parse_cred_file(Path(args.cred_file))
     if args.proxies_list:
         proxies = parse_proxies_file(Path(args.proxies_list))
     headless = resolve_headless(getattr(args, "headless", None))
-    creds, proxies, ckey_keys = run_preflight(
+    creds, proxies = run_preflight(
         creds, proxies, args.skip_preflight, headless=headless,
-        ckey_keys=ckey_keys, nhamang=nhamang, tinhthanh=tinhthanh,
     )
-    if not creds and not proxies and not ckey_keys:
-        log.warning("No creds/proxies/ckey keys; workers will run unauthenticated/direct.")
+    if not creds and not proxies:
+        log.warning("No creds/proxies; workers will run unauthenticated/direct.")
 
-    # Cap series processes to distinct ckey/proxy egress resources (or one
-    # direct process); chapter concurrency is controlled independently.
-    if ckey_keys:
-        p_count = len(ckey_keys)
-        ip_label = f"{p_count} ckey key(s)"
-    else:
-        p_count = len(proxies)
-        ip_label = "direct" if p_count == 0 else f"{p_count} proxies"
+    # Cap series processes to distinct proxy egress resources (or one direct
+    # process); chapter concurrency is controlled independently.
+    p_count = len(proxies)
+    ip_label = "direct" if p_count == 0 else f"{p_count} proxies"
     n_proc = min(workers, max(1, p_count if p_count else 1))
-    # When ckey/proxies present, never share one key/proxy across processes.
+    # Never share one proxy across processes.
     if p_count:
         n_proc = min(workers, p_count)
     if n_proc < workers:
@@ -5743,9 +5211,7 @@ def run_coordinator(args, output_dir):
             n_proc, ip_label, args.chapter_workers,
         )
 
-    assignments = assign_worker_resources(
-        n_proc, creds, proxies=proxies, ckey_keys=ckey_keys,
-    )
+    assignments = assign_worker_resources(n_proc, creds, proxies=proxies)
     state_path = state_path_for(categories)
     state = load_state(state_path)
     if not _state_matches_input(state, categories, intersect):
@@ -5757,26 +5223,15 @@ def run_coordinator(args, output_dir):
         log.info("Coordinator: running listing discovery via HTTPX...")
         first = assignments[0]
         first_cred = first["cred"]
-        headless = resolve_headless(getattr(args, "headless", None))
         session = None
         try:
-            if first.get("ckey_key"):
-                lease = CkeyProxyLease(
-                    first["ckey_key"], nhamang=nhamang, tinhthanh=tinhthanh,
-                )
-                session, _proxy = rebuild_session(
-                    lease=lease, force_lease=True, cred=first_cred,
-                    profile_dir=profile_dir_for(0), headless=headless,
-                    chapter_workers=args.chapter_workers,
-                )
-            else:
-                session, _proxy = rebuild_session(
-                    proxy_url=first.get("proxy") or "",
-                    cred=first_cred,
-                    profile_dir=profile_dir_for(0),
-                    headless=headless,
-                    chapter_workers=args.chapter_workers,
-                )
+            session, _proxy = rebuild_session(
+                proxy_url=first.get("proxy") or "",
+                cred=first_cred,
+                profile_dir=profile_dir_for(0),
+                headless=headless,
+                chapter_workers=args.chapter_workers,
+            )
             _discover_all_categories(
                 session, state, state_path, categories, intersect,
             )
@@ -5826,21 +5281,11 @@ def run_coordinator(args, output_dir):
             cf = _write_worker_cred(assignments[i]["cred"], i)
             cred_files.append(cf)
             proxy = assignments[i]["proxy"]
-            ckey_key = assignments[i].get("ckey_key") or ""
-            cmd = _build_worker_cmd(
-                args, i, sf, cf, proxy, output_dir,
-                ckey_key=ckey_key,
-            )
-            if ckey_key:
-                log.info("Spawning worker %d (slice=%d, ckey=%s, cred=%s, chapter_workers=%d).",
-                         i, len(slice_items), _mask_ckey_key(ckey_key),
-                         assignments[i]["cred"][0] if assignments[i]["cred"] else "none",
-                         args.chapter_workers)
-            else:
-                log.info("Spawning worker %d (slice=%d, proxy=%s, cred=%s, chapter_workers=%d).",
-                         i, len(slice_items), proxy or "direct",
-                         assignments[i]["cred"][0] if assignments[i]["cred"] else "none",
-                         args.chapter_workers)
+            cmd = _build_worker_cmd(args, i, sf, cf, proxy, output_dir)
+            log.info("Spawning worker %d (slice=%d, proxy=%s, cred=%s, chapter_workers=%d).",
+                     i, len(slice_items), proxy or "direct",
+                     assignments[i]["cred"][0] if assignments[i]["cred"] else "none",
+                     args.chapter_workers)
             try:
                 process = subprocess.Popen(cmd)
             except Exception as exc:
@@ -6018,17 +5463,7 @@ def parse_args(argv):
     parser.add_argument("--cred-file", metavar="PATH",
                         help="JSON file {email: password} for per-worker login.")
     parser.add_argument("--proxies-list", metavar="PATH",
-                        help="Text file of static proxies (one per line). "
-                             "Mutually exclusive with --ckey-keys/--ckey-keys-file.")
-    parser.add_argument("--ckey-keys", metavar="KEYS",
-                        help="Comma-separated ckey.vn rotating proxy keys.")
-    parser.add_argument("--ckey-keys-file", metavar="PATH",
-                        help="Text file of ckey.vn keys (one per line).")
-    parser.add_argument("--ckey-nhamang", metavar="NAME", default="random",
-                        choices=["random", "viettel", "vinaphone", "fpt", "vnpt"],
-                        help="ckey ISP filter (default: random).")
-    parser.add_argument("--ckey-tinhthanh", type=int, metavar="N", default=0,
-                        help="ckey province code 0-31 (default: 0 = random).")
+                        help="Text file of static proxies (one per line).")
     parser.add_argument("--catalog", metavar="PATH", default=str(DEFAULT_CATALOG_PATH),
                         help="Global catalog JSON for cross-category skip + metadata "
                              f"(default: {DEFAULT_CATALOG_PATH.name}).")
@@ -6060,9 +5495,6 @@ def parse_args(argv):
     parser.add_argument("--worker-slice-file", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-cred-file", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-proxy", default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--worker-ckey-key", default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--worker-ckey-nhamang", default="random", help=argparse.SUPPRESS)
-    parser.add_argument("--worker-ckey-tinhthanh", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--worker-category", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-categories", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-intersect", action="store_true", default=False,
@@ -6098,18 +5530,6 @@ def main(argv):
     if intersect and not categories:
         print("Error: --intersect requires --category.", file=sys.stderr)
         return 2
-
-    # Resolve ckey keys early; mutual exclusion with static proxies.
-    try:
-        ckey_keys = resolve_ckey_keys(args)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 2
-    if ckey_keys and args.proxies_list:
-        print("Error: --ckey-keys/--ckey-keys-file cannot be combined with "
-              "--proxies-list.", file=sys.stderr)
-        return 2
-    args._ckey_keys_resolved = ckey_keys
 
     args._categories_resolved = categories
     args._intersect_resolved = intersect
@@ -6151,11 +5571,10 @@ def main(argv):
         mode_label += f"({'+'.join(sorted(categories))},{'intersect' if intersect else 'union'})"
     log.info("hako_fast starting (mode=%s, workers=%d, chapter_workers=%d, "
              "image_workers=%d, image_memory_mib=%d, domain=%s, output_dir=%s, "
-             "ckey_keys=%d, catalog=%s)",
+             "catalog=%s)",
              mode_label, args.workers, chapter_workers,
              args.image_workers, args.image_memory_mib,
-             DOMAIN_HOST, output_dir, len(ckey_keys),
-             catalog_file)
+             DOMAIN_HOST, output_dir, catalog_file)
 
     if args.workers > 1 and categories:
         return run_coordinator(args, output_dir)
@@ -6170,46 +5589,19 @@ def main(argv):
         log.info("Resolved %d series input(s).", len(series_urls))
 
     headless = resolve_headless(args.headless)
-    lease = None
     proxy_url = ""
     cred = None
-    # Optional single-cred from env for sequential re-login after soft refresh.
     env_user = os.environ.get("HAKO_USER", "")
     env_pass = os.environ.get("HAKO_PASS", "")
     if env_user and env_pass:
         cred = (env_user, env_pass)
 
-    if ckey_keys:
-        if not args.skip_preflight:
-            try:
-                _, _, good = run_preflight(
-                    {}, [], False, headless=headless,
-                    ckey_keys=ckey_keys,
-                    nhamang=args.ckey_nhamang,
-                    tinhthanh=args.ckey_tinhthanh,
-                )
-                ckey_keys = good
-                args._ckey_keys_resolved = ckey_keys
-            except RuntimeError as e:
-                log.error("%s", e)
-                return 1
-        lease = CkeyProxyLease(
-            ckey_keys[0],
-            nhamang=args.ckey_nhamang,
-            tinhthanh=args.ckey_tinhthanh,
-        )
-        session, proxy_url = rebuild_session(
-            lease=lease, force_lease=True, cred=cred,
-            profile_dir=PROFILE_DIR, headless=headless,
-            chapter_workers=chapter_workers,
-        )
-    else:
-        session, proxy_url = rebuild_session(
-            cred=cred,
-            profile_dir=PROFILE_DIR,
-            headless=headless,
-            chapter_workers=chapter_workers,
-        )
+    session, proxy_url = rebuild_session(
+        cred=cred,
+        profile_dir=PROFILE_DIR,
+        headless=headless,
+        chapter_workers=chapter_workers,
+    )
 
     rc = 0
     try:
@@ -6217,8 +5609,7 @@ def main(argv):
             rc = run_category(session, categories, intersect, args.max,
                               output_dir, dry_run=args.dry_run,
                               chapter_workers=chapter_workers,
-                              proxy_url=proxy_url, lease=lease, cred=cred,
-                              profile_dir=PROFILE_DIR, headless=headless,
+                              proxy_url=proxy_url,
                               catalog_file=catalog_file,
                               force_recrawl=force_recrawl,
                               image_workers=args.image_workers,
@@ -6226,8 +5617,7 @@ def main(argv):
         else:
             rc = run_explicit(session, series_urls, output_dir,
                               chapter_workers=chapter_workers,
-                              proxy_url=proxy_url, lease=lease, cred=cred,
-                              profile_dir=PROFILE_DIR, headless=headless,
+                              proxy_url=proxy_url,
                               catalog_file=catalog_file,
                               force_recrawl=force_recrawl,
                               image_workers=args.image_workers,
